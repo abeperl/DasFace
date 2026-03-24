@@ -1,0 +1,370 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============ GEDOLIM & CONTENT ============
+
+model Gadol {
+  id                String   @id @default(cuid())
+  
+  // Names (all required for quiz)
+  nameHebrew        String
+  nameYiddish       String?
+  nameEnglish       String
+  title             String?  // Rav, Admor, Gaon, etc.
+  
+  // Biographical
+  birthYear         Int?     // Hebrew year
+  deathYear         Int?     // Hebrew year (null = living)
+  birthPlace        String?
+  primaryAffiliation String  // Yeshiva, Chassidus, or Kehilla
+  
+  // Content
+  photoUrl          String
+  photoCredit       String?
+  briefBioHe        String   @db.Text
+  briefBioEn        String   @db.Text
+  briefBioYi        String?  @db.Text
+  
+  // Categorization
+  category          GadolCategory
+  region            GadolRegion
+  era               GadolEra
+  difficulty        Int      @default(2) // 1=easy, 2=medium, 3=hard
+  
+  // Related content
+  famousSefarim     String[] 
+  confusableWith    String[] // IDs of similar-looking Gedolim
+  
+  // Pack membership
+  packId            String
+  pack              ContentPack @relation(fields: [packId], references: [id])
+  
+  // Status
+  isApproved        Boolean  @default(false)
+  submittedBy       String?  // User ID who submitted
+  approvedBy        String?  // Admin who approved
+  approvedAt        DateTime?
+  
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  
+  // Relations
+  quotes            Quote[]
+  userProgress      UserProgress[]
+  submissions       GadolSubmission[]
+  
+  @@index([packId])
+  @@index([category])
+  @@index([isApproved])
+}
+
+model Quote {
+  id        String @id @default(cuid())
+  textHe    String @db.Text
+  textEn    String @db.Text
+  textYi    String? @db.Text
+  source    String?
+  gadolId   String
+  gadol     Gadol  @relation(fields: [gadolId], references: [id], onDelete: Cascade)
+  
+  @@index([gadolId])
+}
+
+model ContentPack {
+  id             String   @id @default(cuid())
+  
+  // Names
+  nameHe         String
+  nameEn         String
+  nameYi         String?
+  descriptionHe  String   @db.Text
+  descriptionEn  String   @db.Text
+  
+  // Cover
+  coverImageUrl  String
+  
+  // Pricing
+  isFree         Boolean  @default(false)
+  priceUsd       Int?     // In cents
+  revenueCatId   String?  // Product ID in RevenueCat
+  
+  // Sponsorship
+  sponsorName    String?
+  sponsorLogo    String?
+  sponsorDedication String?
+  
+  // Metadata
+  version        Int      @default(1)
+  releaseDate    DateTime @default(now())
+  minAppVersion  String   @default("1.0.0")
+  isPublished    Boolean  @default(false)
+  
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  
+  // Relations
+  gedolim        Gadol[]
+  purchases      PackPurchase[]
+  
+  @@index([isPublished])
+}
+
+enum GadolCategory {
+  ROSH_YESHIVA
+  ADMOR
+  POSEK
+  MEKUBAL
+  RAV
+  DAYAN
+  MASHGIACH
+  RISHON
+  ACHARON
+}
+
+enum GadolRegion {
+  LITVISH
+  CHASSIDISH
+  SEPHARDI
+  YEKKE
+  AMERICAN
+  ISRAELI
+  MIXED
+}
+
+enum GadolEra {
+  CONTEMPORARY   // Living or passed after 2000
+  PREVIOUS_GEN   // 1950-2000
+  PRE_WAR        // 1900-1945
+  HISTORICAL     // Before 1900
+}
+
+// ============ USER SUBMITTED CONTENT ============
+
+model GadolSubmission {
+  id              String   @id @default(cuid())
+  
+  // Submitted data
+  nameHebrew      String
+  nameYiddish     String?
+  nameEnglish     String
+  title           String?
+  primaryAffiliation String
+  briefBio        String   @db.Text
+  category        GadolCategory
+  region          GadolRegion
+  era             GadolEra
+  
+  // Photo
+  photoUrl        String   // Uploaded to S3
+  photoSource     String?  // Where user got the photo
+  hasPermission   Boolean  @default(false)
+  
+  // Status
+  status          SubmissionStatus @default(PENDING)
+  reviewNotes     String?
+  reviewedBy      String?
+  reviewedAt      DateTime?
+  
+  // If approved, links to created Gadol
+  gadolId         String?
+  gadol           Gadol?   @relation(fields: [gadolId], references: [id])
+  
+  // Submitter
+  userId          String
+  user            User     @relation(fields: [userId], references: [id])
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([status])
+  @@index([userId])
+}
+
+enum SubmissionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  NEEDS_CHANGES
+}
+
+// ============ USERS & PROGRESS ============
+
+model User {
+  id            String   @id @default(cuid())
+  
+  // Auth (optional - can be anonymous)
+  email         String?  @unique
+  displayName   String?
+  
+  // Role
+  role          UserRole @default(USER)
+  
+  // Stats
+  totalQuizzes  Int      @default(0)
+  totalCorrect  Int      @default(0)
+  currentStreak Int      @default(0)
+  longestStreak Int      @default(0)
+  lastActiveAt  DateTime @default(now())
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  // Relations
+  progress      UserProgress[]
+  purchases     PackPurchase[]
+  classrooms    ClassroomMember[]
+  ownedClassrooms Classroom[]
+  submissions   GadolSubmission[]
+  
+  @@index([email])
+}
+
+enum UserRole {
+  USER
+  TEACHER
+  ADMIN
+}
+
+model UserProgress {
+  id            String   @id @default(cuid())
+  
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  gadolId       String
+  gadol         Gadol    @relation(fields: [gadolId], references: [id], onDelete: Cascade)
+  
+  // Learning stats
+  timesSeen     Int      @default(0)
+  timesCorrect  Int      @default(0)
+  timesIncorrect Int     @default(0)
+  lastSeen      DateTime @default(now())
+  
+  // Spaced repetition (SM-2)
+  easeFactor    Float    @default(2.5)
+  interval      Int      @default(0)  // Days until next review
+  nextReview    DateTime @default(now())
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  @@unique([userId, gadolId])
+  @@index([userId])
+  @@index([nextReview])
+}
+
+model PackPurchase {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  packId    String
+  pack      ContentPack @relation(fields: [packId], references: [id])
+  
+  // RevenueCat data
+  transactionId String?
+  purchasedAt DateTime @default(now())
+  
+  @@unique([userId, packId])
+  @@index([userId])
+}
+
+// ============ CLASSROOM (B2B) ============
+
+model Classroom {
+  id          String   @id @default(cuid())
+  name        String
+  joinCode    String   @unique @db.VarChar(8)
+  
+  // Owner
+  teacherId   String
+  teacher     User     @relation(fields: [teacherId], references: [id])
+  
+  // Settings
+  isActive    Boolean  @default(true)
+  showNames   Boolean  @default(true)
+  resetFreq   ResetFrequency @default(WEEKLY)
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  // Relations
+  members     ClassroomMember[]
+  assignedPacks ClassroomPack[]
+  
+  @@index([joinCode])
+  @@index([teacherId])
+}
+
+model ClassroomMember {
+  id           String   @id @default(cuid())
+  
+  classroomId  String
+  classroom    Classroom @relation(fields: [classroomId], references: [id], onDelete: Cascade)
+  
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  displayName  String
+  
+  // Scores
+  weeklyScore  Int      @default(0)
+  monthlyScore Int      @default(0)
+  allTimeScore Int      @default(0)
+  
+  joinedAt     DateTime @default(now())
+  
+  @@unique([classroomId, userId])
+  @@index([classroomId])
+}
+
+model ClassroomPack {
+  id          String   @id @default(cuid())
+  classroomId String
+  packId      String
+  assignedAt  DateTime @default(now())
+  
+  @@unique([classroomId, packId])
+}
+
+enum ResetFrequency {
+  DAILY
+  WEEKLY
+  MONTHLY
+  NEVER
+}
+
+// ============ SCHOOL LICENSES ============
+
+model SchoolLicense {
+  id             String   @id @default(cuid())
+  
+  institutionName String
+  contactEmail   String
+  licenseKey     String   @unique
+  
+  tier           LicenseTier
+  maxUsers       Int
+  
+  startsAt       DateTime
+  expiresAt      DateTime
+  
+  isActive       Boolean  @default(true)
+  
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  
+  @@index([licenseKey])
+  @@index([isActive])
+}
+
+enum LicenseTier {
+  CLASSROOM   // Up to 40 users
+  SCHOOL      // Up to 200 users
+  DISTRICT    // Unlimited
+}
