@@ -31,6 +31,12 @@ model Gadol {
   briefBioEn        String   @db.Text
   briefBioYi        String?  @db.Text
   
+  // External bio sources
+  wikipediaUrl      String?  // Hebrew Wikipedia article
+  seforiaUrl        String?  // Seforia.org person page
+  yeshivaPediaUrl   String?  // YeshivaPedia/HeWiki
+  gedolimYahadutUrl String?  // gedolim.net or similar
+  
   // Categorization
   category          GadolCategory
   region            GadolRegion

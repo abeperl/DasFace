@@ -11,6 +11,7 @@ import {
   GetObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { enrichGadolBio, extractYears } from "./services/bioEnrichment.js";
 
 const app = new Hono();
 const prisma = new PrismaClient();
@@ -256,7 +257,20 @@ app.post("/api/admin/submissions/:id/review", async (c) => {
       return c.json({ error: "packId required for approval" }, 400);
     }
 
-    // Create the Gadol from submission
+    // Auto-enrich bio from Wikipedia, Sefaria, etc.
+    console.log(`Enriching bio for ${submission.nameEnglish}...`);
+    const enrichment = await enrichGadolBio(
+      submission.nameHebrew,
+      submission.nameEnglish,
+      submission.briefBio
+    );
+    
+    // Extract years if Wikipedia excerpt available
+    const years = enrichment.wikipediaExcerpt 
+      ? extractYears(enrichment.wikipediaExcerpt) 
+      : {};
+
+    // Create the Gadol from submission with enriched data
     const gadol = await prisma.gadol.create({
       data: {
         nameHebrew: submission.nameHebrew,
@@ -264,19 +278,32 @@ app.post("/api/admin/submissions/:id/review", async (c) => {
         nameEnglish: submission.nameEnglish,
         title: submission.title,
         primaryAffiliation: submission.primaryAffiliation,
-        briefBioHe: submission.briefBio,
-        briefBioEn: submission.briefBio, // TODO: Translation
+        // Use enriched bio if user didn't provide detailed one
+        briefBioHe: enrichment.suggestedBioHe || submission.briefBio,
+        briefBioEn: submission.briefBio, // TODO: Translation via AI
         photoUrl: submission.photoUrl,
         photoCredit: submission.photoSource,
         category: submission.category,
         region: submission.region,
         era: submission.era,
+        // Enriched fields
+        wikipediaUrl: enrichment.wikipediaUrl,
+        seforiaUrl: enrichment.seforiaUrl,
+        famousSefarim: enrichment.famousSefarim || [],
+        birthYear: years.birth,
+        deathYear: years.death,
         packId,
         isApproved: true,
         submittedBy: submission.userId,
         approvedBy: reviewedBy,
         approvedAt: new Date(),
       },
+    });
+    
+    console.log(`Created Gadol ${gadol.id} with enrichment:`, {
+      wikipedia: enrichment.wikipediaUrl,
+      seforia: enrichment.seforiaUrl,
+      sefarim: enrichment.famousSefarim?.length || 0,
     });
 
     // Update submission with approved status
@@ -529,6 +556,120 @@ app.get("/api/classrooms/:id/leaderboard", async (c) => {
   });
 
   return c.json(members);
+});
+
+// ============ BIO ENRICHMENT ============
+
+// Manually enrich a Gadol's bio (for existing entries)
+app.post("/api/admin/gedolim/:id/enrich", async (c) => {
+  const id = c.req.param("id");
+  
+  const gadol = await prisma.gadol.findUnique({ where: { id } });
+  if (!gadol) {
+    return c.json({ error: "Gadol not found" }, 404);
+  }
+  
+  console.log(`Enriching bio for ${gadol.nameEnglish}...`);
+  const enrichment = await enrichGadolBio(
+    gadol.nameHebrew,
+    gadol.nameEnglish,
+    gadol.briefBioHe
+  );
+  
+  const years = enrichment.wikipediaExcerpt 
+    ? extractYears(enrichment.wikipediaExcerpt) 
+    : {};
+  
+  const updated = await prisma.gadol.update({
+    where: { id },
+    data: {
+      wikipediaUrl: enrichment.wikipediaUrl || gadol.wikipediaUrl,
+      seforiaUrl: enrichment.seforiaUrl || gadol.seforiaUrl,
+      famousSefarim: enrichment.famousSefarim?.length 
+        ? enrichment.famousSefarim 
+        : gadol.famousSefarim,
+      birthYear: years.birth || gadol.birthYear,
+      deathYear: years.death || gadol.deathYear,
+      // Only update bio if it was auto-generated and we have better data
+      briefBioHe: (!gadol.briefBioHe || gadol.briefBioHe.length < 50) && enrichment.suggestedBioHe
+        ? enrichment.suggestedBioHe
+        : gadol.briefBioHe,
+    },
+  });
+  
+  return c.json({
+    success: true,
+    enrichment: {
+      wikipediaUrl: updated.wikipediaUrl,
+      seforiaUrl: updated.seforiaUrl,
+      famousSefarim: updated.famousSefarim,
+      birthYear: updated.birthYear,
+      deathYear: updated.deathYear,
+    },
+  });
+});
+
+// Bulk enrich all Gedolim missing Wikipedia links
+app.post("/api/admin/gedolim/enrich-all", async (c) => {
+  const gedolim = await prisma.gadol.findMany({
+    where: {
+      isApproved: true,
+      wikipediaUrl: null,
+    },
+    take: 50, // Process in batches
+  });
+  
+  const results = [];
+  
+  for (const gadol of gedolim) {
+    try {
+      const enrichment = await enrichGadolBio(
+        gadol.nameHebrew,
+        gadol.nameEnglish
+      );
+      
+      if (enrichment.wikipediaUrl || enrichment.seforiaUrl) {
+        await prisma.gadol.update({
+          where: { id: gadol.id },
+          data: {
+            wikipediaUrl: enrichment.wikipediaUrl,
+            seforiaUrl: enrichment.seforiaUrl,
+            famousSefarim: enrichment.famousSefarim || gadol.famousSefarim,
+          },
+        });
+        
+        results.push({
+          id: gadol.id,
+          name: gadol.nameEnglish,
+          status: "enriched",
+          wikipedia: !!enrichment.wikipediaUrl,
+          seforia: !!enrichment.seforiaUrl,
+        });
+      } else {
+        results.push({
+          id: gadol.id,
+          name: gadol.nameEnglish,
+          status: "not_found",
+        });
+      }
+      
+      // Rate limit to avoid hammering Wikipedia
+      await new Promise(resolve => setTimeout(resolve, 500));
+    } catch (error) {
+      results.push({
+        id: gadol.id,
+        name: gadol.nameEnglish,
+        status: "error",
+        error: String(error),
+      });
+    }
+  }
+  
+  return c.json({
+    processed: results.length,
+    enriched: results.filter(r => r.status === "enriched").length,
+    results,
+  });
 });
 
 // ============ START SERVER ============
